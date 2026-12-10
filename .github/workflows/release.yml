@@ -12,6 +12,10 @@ jobs:
   build:
     name: Release
     runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -32,10 +36,18 @@ jobs:
     - name: 'Fix permissions'
       run: chmod +x ./Tests/VaultSharp.Extensions.Configuration.Test/approle.sh && chmod +x ./Tests/VaultSharp.Extensions.Configuration.Test/approle_nolist.sh
       shell: bash
+    - name: 'Pack'
+      run: make Pack
+      shell: pwsh
+    - name: 'NuGet login'
+      uses: NuGet/login@v1
+      id: nuget-login
+      with:
+        user: MikhMerk
     - name: 'Publish'
-      run: make Push
+      run: make -o Pack Push
       env:
-        NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
       shell: pwsh
     - name: 'Publish Code Coverage'
       uses: actions/upload-artifact@v7
