@@ -205,5 +205,17 @@ namespace VaultSharp.Extensions.Configuration
         /// ServerCertificateCustomValidationCallback options.
         /// </remarks>
         public Action<HttpMessageHandler>? PostProcessHttpClientHandlerAction { get; set; }
+
+        /// <summary>
+        /// Gets or sets how long the first load waits for Vault to become ready.
+        /// The default, <see cref="TimeSpan.Zero"/>, tries once and throws on any failure.
+        /// </summary>
+        /// <remarks>
+        /// With a positive value, the first <c>Load</c> retries what is transient (a connection failure, a client timeout,
+        /// or HTTP 429, 500, 501, 502, 503 or 504, such as a sealed or uninitialized Vault) with a backoff of 1 s, doubling
+        /// up to 15 s, and logs one warning per retry. A refusal (such as HTTP 400, 403 or 404) still throws at once.
+        /// When the time is up, the last error is thrown. Reloads by <see cref="VaultChangeWatcher"/> never wait.
+        /// </remarks>
+        public TimeSpan StartupTimeout { get; set; }
     }
 }

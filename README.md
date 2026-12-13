@@ -68,6 +68,22 @@ Later in your services you can track changes in app configuration using `IOption
 Keep in mind that your service should be registered as scoped or transient to receive updates.
 Also `IOptionsSnapshot` can return empty value in some cases ([it's .net core bug](https://github.com/dotnet/runtime/issues/37860))
 
+## Waiting for Vault at startup
+
+By default, the first load throws as soon as a request to Vault fails. When your app can start before Vault is ready (Vault and the app start together, or Vault is still sealed), set `StartupTimeout` to make the first load wait:
+
+```csharp
+config.AddVaultConfiguration(
+        () => new VaultOptions("https://vault:8200", vaultToken: null, vaultSecret: secretId, vaultRoleId: roleId)
+        {
+            StartupTimeout = TimeSpan.FromMinutes(2),
+        },
+        "sampleapp",
+        "secret");
+```
+
+During that time the first load retries what is transient: connection failures, client timeouts, and HTTP 429, 500, 501, 502, 503 (sealed) and 504. It waits 1 second, then doubles the wait up to 15 seconds, and logs one warning per retry. A refusal such as HTTP 400, 403 or 404 still throws at once, because a wrong token, role or policy won't fix itself. When the time is up, the last error is thrown. Reloads by `VaultChangeWatcher` never wait.
+
 ## Configuration using additional characters for a configuration path
 
 This will be helpful when you want to flatten the structure of the secrets.

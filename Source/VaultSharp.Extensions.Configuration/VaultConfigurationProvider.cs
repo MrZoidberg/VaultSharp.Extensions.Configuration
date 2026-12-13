@@ -2,12 +2,14 @@ namespace VaultSharp.Extensions.Configuration
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics;
     using System.Globalization;
     using System.Linq;
     using System.Net;
     using System.Net.Http;
     using System.Text;
     using System.Text.Json;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Extensions.Configuration;
     using Microsoft.Extensions.Logging;
@@ -23,7 +25,11 @@ namespace VaultSharp.Extensions.Configuration
     /// </summary>
     public class VaultConfigurationProvider : ConfigurationProvider
     {
+        private static readonly TimeSpan FirstStartupRetryDelay = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan LongestStartupRetryDelay = TimeSpan.FromSeconds(15);
+
         private readonly ILogger? logger;
+        private bool loaded;
         private IVaultClient? vaultClient;
         private readonly Dictionary<string, int> versionsCache;
         private readonly Dictionary<string, IDictionary<string, object>> dataCache;
@@ -101,10 +107,13 @@ namespace VaultSharp.Extensions.Configuration
                     this.vaultClient = new VaultClient(vaultClientSettings);
                 }
 
-                var hasChanges = this.LoadVaultDataAsync(this.vaultClient)
-                     .ConfigureAwait(false)
-                     .GetAwaiter()
-                     .GetResult();
+                var hasChanges = this.loaded || this.ConfigurationSource.Options.StartupTimeout <= TimeSpan.Zero
+                    ? this.LoadVaultDataAsync(this.vaultClient)
+                        .ConfigureAwait(false)
+                        .GetAwaiter()
+                        .GetResult()
+                    : this.LoadWaitingForVault(this.vaultClient, this.ConfigurationSource.Options.StartupTimeout);
+                this.loaded = true;
 
                 if (hasChanges)
                 {
@@ -125,6 +134,58 @@ namespace VaultSharp.Extensions.Configuration
         /// See https://github.com/rajanadar/VaultSharp/blob/34ab400c2a295f4a81d97fc5d65f38509c7e0f05/README.md?plain=1#L92
         /// </summary>
         public void ResetToken() => this.vaultClient?.V1.Auth.ResetVaultToken();
+
+        /// <summary>
+        /// Whether a failure may pass once Vault is up, unsealed or less busy: a connection failure, a client timeout, or
+        /// HTTP 429 or 5xx. Anything else, such as a wrong token or a missing policy, will not fix itself.
+        /// </summary>
+        private static bool IsTransient(Exception exception) => exception switch
+        {
+            HttpRequestException => true,
+            TaskCanceledException => true,
+            VaultApiException api => api.HttpStatusCode == (HttpStatusCode)429 || (int)api.HttpStatusCode >= 500,
+            _ => false,
+        };
+
+        // The reason alone: an exception's message can carry the address and its query.
+        private static string Describe(Exception exception) => exception switch
+        {
+            VaultApiException api when api.HttpStatusCode == HttpStatusCode.ServiceUnavailable => "HTTP 503 (sealed or unavailable)",
+            VaultApiException api when api.HttpStatusCode == HttpStatusCode.NotImplemented => "HTTP 501 (not initialized)",
+            VaultApiException api => $"HTTP {(int)api.HttpStatusCode}",
+            HttpRequestException => "connection failed",
+            TaskCanceledException => "request timed out",
+            _ => exception.GetType().Name,
+        };
+
+        private bool LoadWaitingForVault(IVaultClient vaultClient, TimeSpan timeout)
+        {
+            var elapsed = Stopwatch.StartNew();
+            var delay = FirstStartupRetryDelay;
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return this.LoadVaultDataAsync(vaultClient)
+                        .ConfigureAwait(false)
+                        .GetAwaiter()
+                        .GetResult();
+                }
+                catch (Exception e) when (IsTransient(e) && elapsed.Elapsed + delay < timeout)
+                {
+                    this.logger?.LogWarning(
+                        "VaultConfigurationProvider: Vault is not ready (attempt {Attempt}): {Reason}; retrying in {Delay} s",
+                        attempt,
+                        Describe(e),
+                        delay.TotalSeconds);
+                }
+
+                // A failed login can leave the client holding the failure; the next attempt logs in again.
+                vaultClient.V1.Auth.ResetVaultToken();
+                Thread.Sleep(delay);
+                delay = delay + delay < LongestStartupRetryDelay ? delay + delay : LongestStartupRetryDelay;
+            }
+        }
 
         private async Task<bool> LoadVaultDataAsync(IVaultClient vaultClient)
         {
