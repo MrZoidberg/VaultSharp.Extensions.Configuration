@@ -52,8 +52,27 @@ namespace VaultSharp.Extensions.Configuration.Test
         }
 
         [Theory]
+        [InlineData(HttpStatusCode.BadGateway)]
+        [InlineData(HttpStatusCode.ServiceUnavailable)]
+        [InlineData(HttpStatusCode.GatewayTimeout)]
+        public void StartupTimeout_RetriesOnlyGatewayAndUnavailableStatuses(HttpStatusCode status)
+        {
+            // Fails once with the status, then answers.
+            using var vault = new StubVault(request => request == 1 ? status : HttpStatusCode.NotFound);
+            var logger = new RecordingLogger();
+
+            var configuration = Build(vault.Address, TimeSpan.FromSeconds(30), logger);
+
+            configuration.AsEnumerable().Should().BeEmpty();
+            logger.Warnings.Should().ContainSingle().Which.Should().Contain($"HTTP {(int)status}");
+        }
+
+        [Theory]
         [InlineData(HttpStatusCode.BadRequest)]
         [InlineData(HttpStatusCode.Forbidden)]
+        [InlineData((HttpStatusCode)429)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        [InlineData(HttpStatusCode.NotImplemented)]
         public void StartupTimeout_FailsAtOnceOnARefusal(HttpStatusCode refusal)
         {
             using var vault = new StubVault(_ => refusal);
@@ -65,6 +84,88 @@ namespace VaultSharp.Extensions.Configuration.Test
             load.Should().Throw<VaultApiException>().Which.HttpStatusCode.Should().Be(refusal);
             watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
             vault.Requests.Should().Be(1);
+            logger.Warnings.Should().BeEmpty();
+        }
+
+        [Fact]
+        public void StartupTimeout_BoundsTheWholeFirstLoad_ASlowRequestIncluded()
+        {
+            // Vault takes 3 s to answer, the budget is 250 ms.
+            using var vault = new StubVault((_, _) => HttpStatusCode.NotFound, delay: _ => TimeSpan.FromSeconds(3));
+            var logger = new RecordingLogger();
+            var watch = Stopwatch.StartNew();
+
+            var load = () => Build(vault.Address, TimeSpan.FromMilliseconds(250), logger);
+
+            load.Should().Throw<TimeoutException>().WithMessage("*startup timeout of 0.25 s*");
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1.5));
+            vault.Requests.Should().Be(1);
+            logger.Warnings.Should().BeEmpty();
+        }
+
+        [Fact]
+        public void StartupTimeout_CutsShortARetryThatWouldOutlastTheBudget()
+        {
+            // 503 at once, then a 3 s answer: the retry after 1 s gets only the 0.5 s that are left.
+            using var vault = new StubVault(
+                (request, _) => request == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NotFound,
+                delay: request => request == 1 ? TimeSpan.Zero : TimeSpan.FromSeconds(3));
+            var logger = new RecordingLogger();
+            var watch = Stopwatch.StartNew();
+
+            var load = () => Build(vault.Address, TimeSpan.FromSeconds(1.5), logger);
+
+            load.Should().Throw<TimeoutException>();
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2.5));
+            vault.Requests.Should().Be(2);
+            logger.Warnings.Should().ContainSingle();
+        }
+
+        [Fact]
+        public void StartupTimeout_KeepsTheTokenWhenLoginWorkedAndAReadFailed()
+        {
+            // AppRole login works; the first read of the secret answers 503, the next one answers.
+            var reads = 0;
+            using var vault = new StubVault((_, path) => path.EndsWith("/login", StringComparison.Ordinal)
+                ? HttpStatusCode.OK
+                : Interlocked.Increment(ref reads) == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NotFound);
+            var logger = new RecordingLogger();
+
+            var configuration = Build(vault.Address, TimeSpan.FromSeconds(30), logger, "role", "single-use-secret");
+
+            configuration.AsEnumerable().Should().BeEmpty();
+            vault.Logins.Should().Be(1);
+            logger.Warnings.Should().ContainSingle().Which.Should().Contain("HTTP 503");
+        }
+
+        [Fact]
+        public void StartupTimeout_LogsInAgainAfterAFailedLogin()
+        {
+            // The first login answers 503; VaultSharp keeps that failure unless the token is reset.
+            using var vault = new StubVault((request, path) => path.EndsWith("/login", StringComparison.Ordinal)
+                ? request == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK
+                : HttpStatusCode.NotFound);
+            var logger = new RecordingLogger();
+
+            var configuration = Build(vault.Address, TimeSpan.FromSeconds(30), logger, "role", "secret");
+
+            configuration.AsEnumerable().Should().BeEmpty();
+            vault.Logins.Should().Be(2);
+            logger.Warnings.Should().ContainSingle();
+        }
+
+        [Fact]
+        public void StartupTimeout_DoesNotRetryATlsFailure()
+        {
+            // TLS against a plain HTTP endpoint: the handshake fails, which waiting won't fix.
+            using var vault = new StubVault(_ => HttpStatusCode.NotFound);
+            var logger = new RecordingLogger();
+            var watch = Stopwatch.StartNew();
+
+            var load = () => Build(vault.Address.Replace("http://", "https://"), TimeSpan.FromSeconds(30), logger);
+
+            load.Should().Throw<HttpRequestException>();
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
             logger.Warnings.Should().BeEmpty();
         }
 
@@ -140,14 +241,26 @@ namespace VaultSharp.Extensions.Configuration.Test
     internal sealed class StubVault : IDisposable
     {
         private readonly HttpListener listener = new();
-        private readonly Func<int, HttpStatusCode> status;
+        private readonly Func<int, string, HttpStatusCode> status;
+        private readonly Func<int, TimeSpan>? delay;
         private readonly HttpClient? forward;
         private readonly CancellationTokenSource stop = new();
         private int requests;
+        private int logins;
 
         public StubVault(Func<int, HttpStatusCode> status, string? forwardTo = null)
+            : this((request, _) => status(request), forwardTo)
+        {
+        }
+
+        /// <summary>
+        /// The status function also gets the request path; the delay function, if any, says how long to wait before
+        /// answering each request.
+        /// </summary>
+        public StubVault(Func<int, string, HttpStatusCode> status, string? forwardTo = null, Func<int, TimeSpan>? delay = null)
         {
             this.status = status;
+            this.delay = delay;
             this.Address = $"http://127.0.0.1:{StartupTimeoutTests.FreePort()}";
             this.listener.Prefixes.Add(this.Address + "/");
             this.listener.Start();
@@ -162,6 +275,8 @@ namespace VaultSharp.Extensions.Configuration.Test
         public string Address { get; }
 
         public int Requests => Volatile.Read(ref this.requests);
+
+        public int Logins => Volatile.Read(ref this.logins);
 
         public void Dispose()
         {
@@ -185,25 +300,55 @@ namespace VaultSharp.Extensions.Configuration.Test
                     return;
                 }
 
-                var code = this.status(Interlocked.Increment(ref this.requests));
+                _ = this.AnswerAsync(context);
+            }
+        }
+
+        private async Task AnswerAsync(HttpListenerContext context)
+        {
+            var request = Interlocked.Increment(ref this.requests);
+            var path = context.Request.Url?.AbsolutePath ?? string.Empty;
+            var login = path.EndsWith("/login", StringComparison.Ordinal);
+            if (login)
+            {
+                Interlocked.Increment(ref this.logins);
+            }
+
+            var code = this.status(request, path);
+            try
+            {
+                if (this.delay?.Invoke(request) is { } wait && wait > TimeSpan.Zero)
+                {
+                    await Task.Delay(wait, this.stop.Token);
+                }
+
+                if (code == HttpStatusCode.OK && this.forward is not null)
+                {
+                    await this.ForwardAsync(context);
+                }
+                else
+                {
+                    context.Response.StatusCode = (int)code;
+                    context.Response.ContentType = "application/json";
+                    var body = code is HttpStatusCode.OK && login
+                        ? "{\"auth\":{\"client_token\":\"stub-token\",\"policies\":[\"default\"],\"lease_duration\":3600,\"renewable\":true}}"
+                        : code is HttpStatusCode.OK or HttpStatusCode.NotFound ? "{\"errors\":[]}" : "{\"errors\":[\"stub\"]}";
+                    await using var writer = new StreamWriter(context.Response.OutputStream);
+                    await writer.WriteAsync(body);
+                }
+            }
+            catch (Exception e) when (e is HttpListenerException or ObjectDisposedException or OperationCanceledException or IOException)
+            {
+                // The client gave up or the stub stopped.
+            }
+            finally
+            {
                 try
                 {
-                    if (code == HttpStatusCode.OK && this.forward is not null)
-                    {
-                        await this.ForwardAsync(context);
-                    }
-                    else
-                    {
-                        context.Response.StatusCode = (int)code;
-                        context.Response.ContentType = "application/json";
-                        var body = code is HttpStatusCode.OK or HttpStatusCode.NotFound ? "{\"errors\":[]}" : "{\"errors\":[\"stub\"]}";
-                        await using var writer = new StreamWriter(context.Response.OutputStream);
-                        await writer.WriteAsync(body);
-                    }
-                }
-                finally
-                {
                     context.Response.Close();
+                }
+                catch (Exception e) when (e is HttpListenerException or ObjectDisposedException)
+                {
                 }
             }
         }

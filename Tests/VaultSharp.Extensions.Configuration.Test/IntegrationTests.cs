@@ -852,6 +852,60 @@ namespace VaultSharp.Extensions.Configuration.Test
         }
 
         [Fact]
+        public async Task Success_StartupTimeout_KeepsTheLoginWhenAReadFails_AppRole()
+        {
+            // arrange
+            using var cts = new CancellationTokenSource();
+            var values =
+                new Dictionary<string, IEnumerable<KeyValuePair<string, object>>>
+                {
+                    {
+                        "test", new[]
+                        {
+                            new KeyValuePair<string, object>("option1", "value1"),
+                        }
+                    },
+                };
+
+            var container = this.PrepareVaultContainer(script: "approle.sh");
+            try
+            {
+                await container.StartAsync(cts.Token);
+                var execResult = await container.ExecAsync(new[] { "/tmp/script.sh" });
+                if (execResult.ExitCode != 0)
+                {
+                    throw new Exception(execResult.Stdout + Environment.NewLine + execResult.Stderr);
+                }
+
+                var (roleId, secretId) = await this.GetAppRoleCreds("test-role");
+                await this.LoadDataAsync("http://localhost:8200", values);
+
+                // The real login goes through; the first two reads of the secret answer 503.
+                var reads = 0;
+                using var vault = new StubVault(
+                    (_, path) => path.EndsWith("/login", StringComparison.Ordinal) || Interlocked.Increment(ref reads) > 2
+                        ? HttpStatusCode.OK
+                        : HttpStatusCode.ServiceUnavailable,
+                    "http://localhost:8200");
+                var recorder = new RecordingLogger();
+
+                // act
+                var configurationRoot = await Task.Run(() => StartupTimeoutTests.Build(vault.Address, TimeSpan.FromSeconds(60), recorder, roleId, secretId))
+                    .WaitAsync(TimeSpan.FromSeconds(30), cts.Token);
+
+                // assert
+                configurationRoot.GetValue<string>("option1").Should().Be("value1");
+                vault.Logins.Should().Be(1);
+                recorder.Warnings.Should().HaveCount(2);
+            }
+            finally
+            {
+                await cts.CancelAsync();
+                await container.DisposeAsync();
+            }
+        }
+
+        [Fact]
         public async Task Success_AppRoleAuthMethodNoListPermissions()
         {
             // arrange

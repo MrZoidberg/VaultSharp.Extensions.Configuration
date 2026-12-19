@@ -7,6 +7,7 @@ namespace VaultSharp.Extensions.Configuration
     using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Security.Authentication;
     using System.Text;
     using System.Text.Json;
     using System.Threading;
@@ -30,6 +31,7 @@ namespace VaultSharp.Extensions.Configuration
 
         private readonly ILogger? logger;
         private bool loaded;
+        private StartupDeadlineHandler? startupDeadline;
         private IVaultClient? vaultClient;
         private readonly Dictionary<string, int> versionsCache;
         private readonly Dictionary<string, IDictionary<string, object>> dataCache;
@@ -102,8 +104,16 @@ namespace VaultSharp.Extensions.Configuration
 
                                 this.ConfigurationSource.Options.PostProcessHttpClientHandlerAction?.Invoke(clientHandler);
                             }
-                        }
+                        },
                     };
+
+                    if (this.ConfigurationSource.Options.StartupTimeout > TimeSpan.Zero)
+                    {
+                        // Lets StartupTimeout cut short a request that would outlast the first load's budget.
+                        vaultClientSettings.MyHttpClientProviderFunc = handler =>
+                            new HttpClient(this.startupDeadline = new StartupDeadlineHandler(handler));
+                    }
+
                     this.vaultClient = new VaultClient(vaultClientSettings);
                 }
 
@@ -121,7 +131,7 @@ namespace VaultSharp.Extensions.Configuration
                 }
 
             }
-            catch (Exception e) when (e is VaultApiException || e is System.Net.Http.HttpRequestException)
+            catch (Exception e) when (e is VaultApiException || e is System.Net.Http.HttpRequestException || e is TimeoutException)
             {
                 this.logger?.Log(LogLevel.Error, e, "Cannot load configuration from Vault");
                 throw;
@@ -136,22 +146,38 @@ namespace VaultSharp.Extensions.Configuration
         public void ResetToken() => this.vaultClient?.V1.Auth.ResetVaultToken();
 
         /// <summary>
-        /// Whether a failure may pass once Vault is up, unsealed or less busy: a connection failure, a client timeout, or
-        /// HTTP 429 or 5xx. Anything else, such as a wrong token or a missing policy, will not fix itself.
+        /// Whether a failure may pass once Vault is up, unsealed or reachable: a transport failure other than a TLS
+        /// failure, a client timeout, or HTTP 502, 503 or 504. Anything else, such as a wrong token, a missing policy or
+        /// an untrusted certificate, will not fix itself.
         /// </summary>
         private static bool IsTransient(Exception exception) => exception switch
         {
-            HttpRequestException => true,
+            VaultApiException api => api.HttpStatusCode is HttpStatusCode.BadGateway
+                or HttpStatusCode.ServiceUnavailable
+                or HttpStatusCode.GatewayTimeout,
+            HttpRequestException => !IsTlsFailure(exception),
             TaskCanceledException => true,
-            VaultApiException api => api.HttpStatusCode == (HttpStatusCode)429 || (int)api.HttpStatusCode >= 500,
             _ => false,
         };
+
+        private static bool IsTlsFailure(Exception exception)
+        {
+            for (var inner = exception.InnerException; inner != null; inner = inner.InnerException)
+            {
+                if (inner is AuthenticationException
+                    || inner is WebException { Status: WebExceptionStatus.TrustFailure or WebExceptionStatus.SecureChannelFailure })
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         // The reason alone: an exception's message can carry the address and its query.
         private static string Describe(Exception exception) => exception switch
         {
             VaultApiException api when api.HttpStatusCode == HttpStatusCode.ServiceUnavailable => "HTTP 503 (sealed or unavailable)",
-            VaultApiException api when api.HttpStatusCode == HttpStatusCode.NotImplemented => "HTTP 501 (not initialized)",
             VaultApiException api => $"HTTP {(int)api.HttpStatusCode}",
             HttpRequestException => "connection failed",
             TaskCanceledException => "request timed out",
@@ -160,30 +186,62 @@ namespace VaultSharp.Extensions.Configuration
 
         private bool LoadWaitingForVault(IVaultClient vaultClient, TimeSpan timeout)
         {
-            var elapsed = Stopwatch.StartNew();
-            var delay = FirstStartupRetryDelay;
-            for (var attempt = 1; ; attempt++)
+            // One budget for the whole first load: logins, reads and the waits between them.
+            var budget = Stopwatch.StartNew();
+            this.startupDeadline?.Start(budget, timeout);
+            try
             {
-                try
+                var delay = FirstStartupRetryDelay;
+                var loggedIn = false;
+                for (var attempt = 1; ; attempt++)
                 {
-                    return this.LoadVaultDataAsync(vaultClient)
-                        .ConfigureAwait(false)
-                        .GetAwaiter()
-                        .GetResult();
-                }
-                catch (Exception e) when (IsTransient(e) && elapsed.Elapsed + delay < timeout)
-                {
-                    this.logger?.LogWarning(
-                        "VaultConfigurationProvider: Vault is not ready (attempt {Attempt}): {Reason}; retrying in {Delay} s",
-                        attempt,
-                        Describe(e),
-                        delay.TotalSeconds);
-                }
+                    try
+                    {
+                        if (!loggedIn)
+                        {
+                            this.LogIn(vaultClient);
+                            loggedIn = true;
+                        }
 
-                // A failed login can leave the client holding the failure; the next attempt logs in again.
+                        return this.LoadVaultDataAsync(vaultClient)
+                            .ConfigureAwait(false)
+                            .GetAwaiter()
+                            .GetResult();
+                    }
+                    catch (Exception e) when (IsTransient(e) && budget.Elapsed + delay < timeout)
+                    {
+                        this.logger?.LogWarning(
+                            "VaultConfigurationProvider: Vault is not ready (attempt {Attempt}): {Reason}; retrying in {Delay} s",
+                            attempt,
+                            Describe(e),
+                            delay.TotalSeconds);
+                    }
+
+                    Thread.Sleep(delay);
+                    delay = delay + delay < LongestStartupRetryDelay ? delay + delay : LongestStartupRetryDelay;
+                }
+            }
+            finally
+            {
+                this.startupDeadline?.Stop();
+            }
+        }
+
+        // Logs in once. Only a failed login is reset, because VaultSharp keeps the failure; a token from a login that
+        // worked is kept for the next attempt, so a single-use SecretID is not spent twice.
+        private void LogIn(IVaultClient vaultClient)
+        {
+            try
+            {
+                vaultClient.V1.Auth.PerformImmediateLogin()
+                    .ConfigureAwait(false)
+                    .GetAwaiter()
+                    .GetResult();
+            }
+            catch
+            {
                 vaultClient.V1.Auth.ResetVaultToken();
-                Thread.Sleep(delay);
-                delay = delay + delay < LongestStartupRetryDelay ? delay + delay : LongestStartupRetryDelay;
+                throw;
             }
         }
 

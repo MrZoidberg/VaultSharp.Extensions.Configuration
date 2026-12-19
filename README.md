@@ -82,7 +82,9 @@ config.AddVaultConfiguration(
         "secret");
 ```
 
-During that time the first load retries what is transient: connection failures, client timeouts, and HTTP 429, 500, 501, 502, 503 (sealed) and 504. It waits 1 second, then doubles the wait up to 15 seconds, and logs one warning per retry. A refusal such as HTTP 400, 403 or 404 still throws at once, because a wrong token, role or policy won't fix itself. When the time is up, the last error is thrown. Reloads by `VaultChangeWatcher` never wait.
+During that time the first load retries what is transient: connection failures, client timeouts, and HTTP 502, 503 (sealed) and 504. It waits 1 second, then doubles the wait up to 15 seconds, and logs one warning per retry. Anything else still throws at once, such as HTTP 400, 403, 404 or 500, or a TLS certificate failure, because a wrong token, role, policy or certificate won't fix itself.
+
+`StartupTimeout` bounds the whole first load: logins, reads and the waits between them. A request still running when the time is up is cancelled with a `TimeoutException`; otherwise the last error is thrown. A login that worked is kept across retries, so a single-use SecretID is not spent again when a later read fails. Reloads by `VaultChangeWatcher` never wait.
 
 ## Configuration using additional characters for a configuration path
 
