@@ -52,10 +52,13 @@ namespace VaultSharp.Extensions.Configuration.Test
         }
 
         [Theory]
+        [InlineData((HttpStatusCode)429)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        [InlineData(HttpStatusCode.NotImplemented)]
         [InlineData(HttpStatusCode.BadGateway)]
         [InlineData(HttpStatusCode.ServiceUnavailable)]
         [InlineData(HttpStatusCode.GatewayTimeout)]
-        public void StartupTimeout_RetriesOnlyGatewayAndUnavailableStatuses(HttpStatusCode status)
+        public void StartupTimeout_RetriesRateLimitAndServerErrors(HttpStatusCode status)
         {
             // Fails once with the status, then answers.
             using var vault = new StubVault(request => request == 1 ? status : HttpStatusCode.NotFound);
@@ -70,9 +73,6 @@ namespace VaultSharp.Extensions.Configuration.Test
         [Theory]
         [InlineData(HttpStatusCode.BadRequest)]
         [InlineData(HttpStatusCode.Forbidden)]
-        [InlineData((HttpStatusCode)429)]
-        [InlineData(HttpStatusCode.InternalServerError)]
-        [InlineData(HttpStatusCode.NotImplemented)]
         public void StartupTimeout_FailsAtOnceOnARefusal(HttpStatusCode refusal)
         {
             using var vault = new StubVault(_ => refusal);
@@ -84,6 +84,18 @@ namespace VaultSharp.Extensions.Configuration.Test
             load.Should().Throw<VaultApiException>().Which.HttpStatusCode.Should().Be(refusal);
             watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
             vault.Requests.Should().Be(1);
+            logger.Warnings.Should().BeEmpty();
+        }
+
+        [Fact]
+        public void StartupTimeout_LoadsAMissingPathAsEmptyConfiguration()
+        {
+            using var vault = new StubVault(_ => HttpStatusCode.NotFound);
+            var logger = new RecordingLogger();
+
+            var configuration = Build(vault.Address, TimeSpan.FromSeconds(30), logger);
+
+            configuration.AsEnumerable().Should().BeEmpty();
             logger.Warnings.Should().BeEmpty();
         }
 

@@ -152,9 +152,7 @@ namespace VaultSharp.Extensions.Configuration
         /// </summary>
         private static bool IsTransient(Exception exception) => exception switch
         {
-            VaultApiException api => api.HttpStatusCode is HttpStatusCode.BadGateway
-                or HttpStatusCode.ServiceUnavailable
-                or HttpStatusCode.GatewayTimeout,
+            VaultApiException api => (int)api.HttpStatusCode == 429 || (int)api.HttpStatusCode >= 500,
             HttpRequestException => !IsTlsFailure(exception),
             TaskCanceledException => true,
             _ => false,
