@@ -16,7 +16,9 @@ services:
       <<: *environment-variables
       WAIT_HOSTS: vault:8200
     depends_on:
-      - vault
+      vault:
+        # The image reports healthy once Vault is up and the sample secrets are loaded.
+        condition: service_healthy
 
   vault:
     image: mikhailmerkulov/vault-dev-docker:latest
